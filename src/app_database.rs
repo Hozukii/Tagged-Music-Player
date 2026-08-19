@@ -2,6 +2,7 @@
     use rusqlite::{Connection, Result,params,named_params};
     use std::borrow::Cow;
     use std::time::Duration;
+use std::u32;
     use lofty::tag::items::Timestamp;
     use super::metadata_scraper::ScrapeResult;
 
@@ -16,19 +17,29 @@
         pub album_id: Option<u32>,
     }
 
-    pub struct NewAlbum {
-        pub album_title: Option<String>,
-        pub artist_id: Option<u32>,
-        pub album_year: Option<String>
-    }
-
     pub struct Album{
         pub album_id: u32,
         pub album_title: Option<String>,
         pub album_year: Option<String>
 
     }
+    pub struct Artist{
+        pub artist_id: u32,
+        artist_name: String
+    }
 
+    pub struct SongArtists {
+        track_id:u32,
+        artist_id: u32,
+    }
+    pub struct Tags {
+            tag_id: u32,
+            tag_name: String
+    }
+    pub struct TrackTagging{
+        track_id: u32,
+        tag_id: u32
+    }
     // constants
     const DATABASE_FILENAME: &str = "Music_database.db";
     const INIT_SCRIPT: &str =  r#"
@@ -133,9 +144,15 @@
         )?;
         Ok(())
     }
+    pub fn find_track_id(conn: & Connection,file_path: & str) -> Result<u32>{
+        let track_id =  conn.query_row_and_then("SELECT track_id FROM Tracks WHERE file_path = ?1",
+            params![file_path],
+            |row| row.get(0),
+        )?;
+     Ok(track_id)
+    }
 
-
-    pub fn insert_album (conn: &Connection, album: & ScrapeResult,artist_id:  Option<u32>) -> Result<()> {
+    pub fn insert_album (conn: &Connection, album: & ScrapeResult,artist_id:  & Option<u32>) -> Result<()> {
         conn.execute(
             " INSERT OR IGNORE INTO Album(album_title, artist_id, album_year)
             VALUES (:album_title, :artist_id, :album_year)",
@@ -155,7 +172,7 @@
      Ok(album_id)
     }
 
-    pub fn insert_song_artists (conn: &mut Connection, artist_id: & [u32], track_id: &Option<String>) -> Result<()> {
+    pub fn insert_song_artists (conn: &mut Connection, artist_id: & [u32], track_id: &u32) -> Result<()> {
         let tx = conn.transaction()?;
 
         for ids in artist_id.iter() {
@@ -168,5 +185,25 @@
         }
 
         tx.commit()?;
+        Ok(())
+    }
+    pub fn insert_tags (conn: &Connection, tag_name: &str) -> Result<()> {
+        conn.execute(" INSERT OR IGNORE INTO Tags(tag_name) VALUES (?1)",
+            params![tag_name])?;
+        Ok(())
+    }
+    pub fn find_tag_id (conn: &Connection, tag_name: &str) -> Result<u32> {
+        let tag_id = conn.query_row_and_then("SELECT tag_id FROM Tags WHERE tag_name = ?1",
+            params![tag_name],
+            |row| row.get(0)
+        )?;
+        Ok(tag_id)
+    }
+    pub fn insert_taggings (conn: & Connection, track_id: & u32, tag_id: & u32) -> Result<()> {
+        conn.execute("INSERT OR IGNORE INTO Track_tagging(track_id,tag_id) VALUES (:track_id, :tag_id)",
+        named_params!{
+            ":track_id": track_id,
+            ":tag_id": tag_id,
+        })?;
         Ok(())
     }
