@@ -1,0 +1,41 @@
+use lofty::prelude::*;
+use lofty::probe::Probe;
+
+use std::path::Path;
+use Player::app_database;
+use Player::metadata_scraper;
+use Player::metadata_scraper::ScrapeResult;
+
+
+fn main() {
+    let mut db_path =
+        app_database::path("Music_database.db").expect("Was not able to open/create database file");
+    app_database::initialize(&db_path).expect("Was not able to create database");
+
+    // /home/hozu/Downloads/Music/Tiffany Day - HALO (2026)/Tiffany Day/HALO (2026)/06 - NO LUCK.flac
+    // /home/hozu/Downloads/Music/Erica I don't know nightcore.mp3
+    // /home/hozu/Downloads/Music/Hikaru Utada - First Love (1999)/Hikaru Utada/First Love (1999)/05 - 甘いワナ ～Paint It, Black.mp3
+     let path_str = "/home/hozu/Downloads/Music/Erica I don't know nightcore.mp3";
+    let checked_path= match metadata_scraper::check_path(path_str) {
+        Ok(path) => path,
+        Err(error) => panic!("Problem opening the file: {error:?}")
+    };
+    let result = metadata_scraper::track_info(&checked_path,path_str);
+    app_database::insert_artist(&mut db_path,&result.artist_names).expect("failed to insert artist");
+    let artist_ids = app_database::find_artist_ids(&db_path,&result.artist_names);
+    app_database::insert_album(& db_path, & result,artist_ids.unwrap().into_iter().nth(0)).expect("Couldn't insert album");
+    app_database::insert_track(& db_path, result,None).expect("Couldn't insert track");
+    // pub fn check_path(path_str: &str) -> Result<TaggedFile,FileParseError>
+    // pub fn track_info<'a>(tagged_file: &'a TaggedFile, file_path: & str,album_id: Option<u32>) -> NewTrack{
+    // pub fn tag_info(tagged_file: TaggedFile) {
+    // pub fn insert_artist(conn: Connection, artist_name: Option<Cow<'_, str>>) -> Result<()>  {
+    // pub fn insert_track(conn: Connection, track_title: Option<Cow<'_, str>> , track_number: Option<u32>, file_path: &str, duration: Duration, album_id: Option<u32>, track_date: Option<Timestamp>) -> Result<()> {
+    // pub fn insert_album (conn:Connection,album: NewAlbum) -> Result<()> {
+
+    // check path
+    // show info
+    // pass into artist
+    // pass into album
+    // pass into track
+    //
+}
