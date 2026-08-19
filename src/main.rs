@@ -25,6 +25,9 @@ fn main() {
     let artist_ids = app_database::find_artist_ids(&db_path,&result.artist_names);
     app_database::insert_album(& db_path, & result,artist_ids.unwrap().into_iter().nth(0)).expect("Couldn't insert album");
     app_database::insert_track(& db_path, result,None).expect("Couldn't insert track");
+
+    // app_database::insert_song_artists(& mut db_path, artist_ids.expect("Couldn't find artists to insert"), track_id);
+
     // pub fn check_path(path_str: &str) -> Result<TaggedFile,FileParseError>
     // pub fn track_info<'a>(tagged_file: &'a TaggedFile, file_path: & str,album_id: Option<u32>) -> NewTrack{
     // pub fn tag_info(tagged_file: TaggedFile) {

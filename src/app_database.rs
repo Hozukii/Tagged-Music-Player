@@ -115,7 +115,7 @@
 
         result.push(artist_id);
         };
-        Ok((result))
+        Ok(result)
     }
      pub fn insert_track(conn: &Connection, track: ScrapeResult, album_id: Option<u32>) -> Result<()> {
         conn.execute (
@@ -145,5 +145,28 @@
                 ":album_year": album.track_year,
             },
         )?;
+        Ok(())
+    }
+    pub fn find_album_id (conn: &Connection, artist_id: & Option<u32>, album_title: & Option<String>) -> Result<u32> {
+        let album_id =  conn.query_row_and_then("SELECT album_id FROM Album WHERE album_title = ?1 AND artist_id = ?2",
+            params![album_title,artist_id],
+            |row| row.get(0),
+        )?;
+     Ok(album_id)
+    }
+
+    pub fn insert_song_artists (conn: &mut Connection, artist_id: & [u32], track_id: &Option<String>) -> Result<()> {
+        let tx = conn.transaction()?;
+
+        for ids in artist_id.iter() {
+            tx.execute ("INSERT OR IGNORE INTO Song_artists(artist_id,track_id) VALUES (:artist_id,:track_id)",
+                named_params!{
+                    ":artist_id": ids,
+                    ":track_id": track_id
+                }
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
