@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 lofty = "0.25.1"
+walkdir = "2"

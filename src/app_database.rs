@@ -2,9 +2,14 @@
     use rusqlite::{Connection, Result,params,named_params};
     use std::borrow::Cow;
     use std::time::Duration;
-use std::u32;
+    use std::u32;
     use lofty::tag::items::Timestamp;
-    use super::metadata_scraper::ScrapeResult;
+    use walkdir::WalkDir;
+    use std::path::{PathBuf,Path};
+    use std::{io,ffi::OsStr,};
+    use super::metadata_scraper::{ScrapeResult,check_path,tag_info,track_info};
+    use crate::metadata_scraper;
+
 
 
 
@@ -43,8 +48,8 @@ use std::u32;
     // constants
     const DATABASE_FILENAME: &str = "Music_database.db";
     const INIT_SCRIPT: &str =  r#"
-
     PRAGMA foreign_keys = ON;
+
 
     CREATE TABLE IF NOT EXISTS Artist (
         artist_id INTEGER PRIMARY KEY ,
@@ -92,6 +97,258 @@ use std::u32;
         FOREIGN KEY (track_id) REFERENCES Tracks(track_id) ON DELETE CASCADE,
         FOREIGN KEY (tag_id) REFERENCES Tags(tag_id) ON DELETE CASCADE
     );
+
+    -- 1. Create the unified FTS5 virtual table
+    CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+        id UNINDEXED,         -- Primary key of the entity
+        type UNINDEXED,       -- 'artist', 'album', 'track', 'tag'
+        title,                -- Primary name (Track name, Album title, Artist name, Tag name)
+        context,              -- Secondary keywords (Artists for tracks/albums, Album for tracks)
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+
+    -- =========================================================
+    -- ARTIST TRIGGERS
+    -- =========================================================
+    CREATE TRIGGER IF NOT EXISTS artist_ai AFTER INSERT ON Artist BEGIN
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (NEW.artist_id, 'artist', NEW.artist_name, '');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS artist_au AFTER UPDATE OF artist_name ON Artist BEGIN
+        -- 1. Update the artist search record
+        DELETE FROM search_fts WHERE id = OLD.artist_id AND type = 'artist';
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (NEW.artist_id, 'artist', NEW.artist_name, '');
+
+        -- 2. Refresh search records for albums by this artist
+        DELETE FROM search_fts
+        WHERE id IN (SELECT album_id FROM Album WHERE artist_id = NEW.artist_id)
+          AND type = 'album';
+
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT album_id, 'album', album_title, NEW.artist_name
+        FROM Album
+        WHERE artist_id = NEW.artist_id;
+
+        -- 3. Refresh search records for tracks associated with this artist
+        DELETE FROM search_fts
+        WHERE id IN (SELECT track_id FROM Song_artists WHERE artist_id = NEW.artist_id)
+          AND type = 'track';
+
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || COALESCE((SELECT al.album_title FROM Album al WHERE al.album_id = t.album_id), '')
+            )
+        FROM Tracks t
+        WHERE t.track_id IN (SELECT track_id FROM Song_artists WHERE artist_id = NEW.artist_id);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS artist_ad AFTER DELETE ON Artist BEGIN
+        DELETE FROM search_fts WHERE id = OLD.artist_id AND type = 'artist';
+    END;
+
+    -- =========================================================
+    -- ALBUM TRIGGERS
+    -- =========================================================
+    CREATE TRIGGER IF NOT EXISTS album_ai AFTER INSERT ON Album BEGIN
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (
+            NEW.album_id,
+            'album',
+            NEW.album_title,
+            COALESCE((SELECT artist_name FROM Artist WHERE artist_id = NEW.artist_id), '')
+        );
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS album_au AFTER UPDATE OF album_title, artist_id ON Album BEGIN
+        -- 1. Update the album search record
+        DELETE FROM search_fts WHERE id = OLD.album_id AND type = 'album';
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (
+            NEW.album_id,
+            'album',
+            NEW.album_title,
+            COALESCE((SELECT artist_name FROM Artist WHERE artist_id = NEW.artist_id), '')
+        );
+
+        -- 2. Refresh search records for tracks belonging to this album
+        DELETE FROM search_fts
+        WHERE id IN (SELECT track_id FROM Tracks WHERE album_id = NEW.album_id)
+          AND type = 'track';
+
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || NEW.album_title
+            )
+        FROM Tracks t
+        WHERE t.album_id = NEW.album_id;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS album_ad AFTER DELETE ON Album BEGIN
+        DELETE FROM search_fts WHERE id = OLD.album_id AND type = 'album';
+    END;
+
+    -- =========================================================
+    -- TRACKS & SONG_ARTISTS TRIGGERS
+    -- =========================================================
+
+    -- When a track is inserted
+    CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON Tracks BEGIN
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (
+            NEW.track_id,
+            'track',
+            NEW.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = NEW.track_id
+                ) || ' ' || COALESCE((SELECT album_title FROM Album WHERE album_id = NEW.album_id), '')
+            )
+        );
+    END;
+
+    -- When a track is updated
+    CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF track_title, album_id ON Tracks BEGIN
+        DELETE FROM search_fts WHERE id = OLD.track_id AND type = 'track';
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (
+            NEW.track_id,
+            'track',
+            NEW.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = NEW.track_id
+                ) || ' ' || COALESCE((SELECT album_title FROM Album WHERE album_id = NEW.album_id), '')
+            )
+        );
+    END;
+
+    -- When a track is deleted
+    CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON Tracks BEGIN
+        DELETE FROM search_fts WHERE id = OLD.track_id AND type = 'track';
+    END;
+
+    -- When artists are linked to a track
+    CREATE TRIGGER IF NOT EXISTS song_artists_ai AFTER INSERT ON Song_artists BEGIN
+        DELETE FROM search_fts WHERE id = NEW.track_id AND type = 'track';
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || COALESCE((SELECT al.album_title FROM Album al WHERE al.album_id = t.album_id), '')
+            )
+        FROM Tracks t
+        WHERE t.track_id = NEW.track_id;
+    END;
+
+    -- When an artist association is modified
+    CREATE TRIGGER IF NOT EXISTS song_artists_au AFTER UPDATE ON Song_artists BEGIN
+        -- Refresh old track if track_id changed
+        DELETE FROM search_fts WHERE id = OLD.track_id AND type = 'track';
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || COALESCE((SELECT al.album_title FROM Album al WHERE al.album_id = t.album_id), '')
+            )
+        FROM Tracks t
+        WHERE t.track_id = OLD.track_id;
+
+        -- Refresh new track
+        DELETE FROM search_fts WHERE id = NEW.track_id AND type = 'track';
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || COALESCE((SELECT al.album_title FROM Album al WHERE al.album_id = t.album_id), '')
+            )
+        FROM Tracks t
+        WHERE t.track_id = NEW.track_id;
+    END;
+
+    -- When an artist is unlinked from a track
+    CREATE TRIGGER IF NOT EXISTS song_artists_ad AFTER DELETE ON Song_artists BEGIN
+        DELETE FROM search_fts WHERE id = OLD.track_id AND type = 'track';
+        INSERT INTO search_fts(id, type, title, context)
+        SELECT
+            t.track_id,
+            'track',
+            t.track_title,
+            TRIM(
+                (
+                    SELECT COALESCE(GROUP_CONCAT(a.artist_name, ' '), '')
+                    FROM Song_artists sa
+                    JOIN Artist a ON sa.artist_id = a.artist_id
+                    WHERE sa.track_id = t.track_id
+                ) || ' ' || COALESCE((SELECT al.album_title FROM Album al WHERE al.album_id = t.album_id), '')
+            )
+        FROM Tracks t
+        WHERE t.track_id = OLD.track_id;
+    END;
+
+    -- =========================================================
+    -- TAG TRIGGERS
+    -- =========================================================
+    CREATE TRIGGER IF NOT EXISTS tags_ai AFTER INSERT ON Tags BEGIN
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (NEW.tag_id, 'tag', NEW.tag_name, '');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS tags_au AFTER UPDATE OF tag_name ON Tags BEGIN
+        DELETE FROM search_fts WHERE id = OLD.tag_id AND type = 'tag';
+        INSERT INTO search_fts(id, type, title, context)
+        VALUES (NEW.tag_id, 'tag', NEW.tag_name, '');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS tags_ad AFTER DELETE ON Tags BEGIN
+        DELETE FROM search_fts WHERE id = OLD.tag_id AND type = 'tag';
+    END;
 
         "#;
 
@@ -206,4 +463,71 @@ use std::u32;
             ":tag_id": tag_id,
         })?;
         Ok(())
+    }
+
+    pub fn new_track( mut conn: & mut Connection, path_str:  & str) {
+        let checked_path= match metadata_scraper::check_path(path_str) {
+            Ok(path) => path,
+            Err(error) => panic!("Problem opening the file: {error:?}")
+        };
+
+        let result = metadata_scraper::track_info(&checked_path,path_str);
+
+        insert_artist(&mut conn,&result.artist_names).expect("failed to insert artist");
+
+        let artist_ids = find_artist_ids(&conn,&result.artist_names).expect("Couldn't find artist_ids");
+        insert_album(& conn, & result, & artist_ids.first().copied()).expect("Couldn't insert album");
+        let album_id = find_album_id(& conn,  & artist_ids.first().copied(), & result.album_title).ok();
+        insert_track(& conn, result,album_id).expect("Couldn't insert track");
+        let track_id = find_track_id(&conn, & path_str).expect("Couldn't find track id");
+        insert_song_artists(&mut conn, & artist_ids, & track_id).expect("Couldn't insert song artists");
+
+    }
+
+    pub fn find_files(path_location: impl AsRef<Path>) -> io::Result<Vec<PathBuf>> {
+
+        let root = path_location.as_ref();
+        // Ensure root directory exists and is a directory
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Directory not found or is not a directory: {}", root.display()),
+            ));
+        }
+
+        let allowed_extensions = [
+            // Standard MPEG / AAC
+            "mp3", "mp2", "mp1", "aac", "m4a", "m4b", "m4p", "m4v", "mp4",
+
+            // Ogg containers & Xiph formats
+            "ogg", "oga", "opus", "flac", "spx",
+
+            // Uncompressed & PCM / RIFF
+            "wav", "wave", "aif", "aiff", "aifc",
+
+            // Other lossless & specialized audio formats
+            "ape", "wv", "mpc",
+
+            // Module & Tracker music
+            "it", "s3m", "xm", "mod"
+        ];
+        let mut music_filepaths: Vec<PathBuf> = Vec::new();
+   for entry in WalkDir::new(path_location).into_iter().flatten() {
+
+       if !entry.file_type().is_file() {
+           continue;
+       }
+
+       let path = entry.path();
+
+       let is_music = path.extension().and_then(OsStr::to_str).is_some_and(|ext| allowed_extensions.contains(&ext.to_ascii_lowercase().as_str()));
+
+        if is_music {
+            music_filepaths.push(path.to_path_buf());
+        }
+       }
+       for path in &music_filepaths {
+           println!("{}",path.display());
+       }
+       Ok(music_filepaths)
     }
